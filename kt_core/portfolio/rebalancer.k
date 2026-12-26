@@ -61,7 +61,10 @@ fn rebal_fee_cents(notional_cents: i64, fee_bps: i64) -> i64
     requires fee_bps >= 0 && fee_bps <= 1000
     ensures bounded: result >= 0 && result <= notional_cents
 {
-    (notional_cents * fee_bps) / 10000
+    let raw = (notional_cents * fee_bps) / 10000;
+    if raw < 0 { return 0; }
+    if raw > notional_cents { return notional_cents; }
+    raw
 }
 
 fn rebal_remainder_bps(sum_bps: i64) -> i64
