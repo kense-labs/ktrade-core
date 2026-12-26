@@ -115,19 +115,19 @@ fn compute_seasonality(bars: const kt_model::OHLCV[:]) -> SeasonalityReport {
     for i in 0..12 {
         if rep.months[i].count > 0 {
             rep.months[i].avg_ret_pct = m_sum[i] / rep.months[i].count;
-            rep.months[i].win_rate_pct = (rep.months[i].wins / rep.months[i].count) * 100.0;
+            rep.months[i].win_rate_pct = ((rep.months[i].wins as f64) / rep.months[i].count) * 100.0;
         }
     }
     for i in 0..7 {
         if rep.weekdays[i].count > 0 {
             rep.weekdays[i].avg_ret_pct = w_sum[i] / rep.weekdays[i].count;
-            rep.weekdays[i].win_rate_pct = (rep.weekdays[i].wins / rep.weekdays[i].count) * 100.0;
+            rep.weekdays[i].win_rate_pct = ((rep.weekdays[i].wins as f64) / rep.weekdays[i].count) * 100.0;
         }
     }
     for i in 0..24 {
         if rep.hours[i].count > 0 {
             rep.hours[i].avg_ret_pct = h_sum[i] / rep.hours[i].count;
-            rep.hours[i].win_rate_pct = (rep.hours[i].wins / rep.hours[i].count) * 100.0;
+            rep.hours[i].win_rate_pct = ((rep.hours[i].wins as f64) / rep.hours[i].count) * 100.0;
         }
     }
     rep

@@ -355,11 +355,13 @@ fn test_p4_options_seasonality_statarb_stress_and_pine_opt() {
     let sea = kt_analytics::compute_seasonality(b_btc[..]);
     assert(sea.total_samples == 364);
     var m_cnt: i64 = 0;
+    var has_nonzero_wr = false;
     for m in sea.months {
         assert(m.win_rate_pct >= 0.0 && m.win_rate_pct <= 100.0);
+        if m.win_rate_pct > 1.0 && m.win_rate_pct < 99.0 { has_nonzero_wr = true; }
         m_cnt += m.count;
     }
-    assert(m_cnt == 364);
+    assert(m_cnt == 364 && has_nonzero_wr);
     let arb = kt_analytics::compute_stat_arb_report(b_eth[..], b_btc[..]);
     assert(arb.sample_len == 365 && is_finite(arb.hedge_beta) && is_finite(arb.current_zscore));
 
