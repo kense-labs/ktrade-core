@@ -1197,6 +1197,10 @@ fn run_pine_strategy_institutional(
     analytics: kt_backtest::BacktestAnalytics&,
     inputs: PineInputSpec[8]&,
     input_count: i64&,
+    ov0_name: const u8[:] = "",
+    ov0_val: f64 = 0.0,
+    ov1_name: const u8[:] = "",
+    ov1_val: f64 = 0.0,
 ) -> ScriptDiag {
     let mb = clamp(limits.max_bytes, 1, 65536);
     let ml = clamp(limits.max_lines, 1, 1024);
@@ -1330,13 +1334,16 @@ fn run_pine_strategy_institutional(
                         let pfx: i64 = if is_int { 10 } else { 12 };
                         let inner = rhs[pfx..(rhs.len - 1)];
                         let cm = find_char_outside_parens(inner, ',', 0);
-                        let def_v, dok = parse_simple_f64(if cm >= 0 { inner[0..cm] } else { inner });
-                        if !dok || (is_int && floor(def_v) != def_v) {
+                        let def_v_raw, dok = parse_simple_f64(if cm >= 0 { inner[0..cm] } else { inner });
+                        if !dok || (is_int && floor(def_v_raw) != def_v_raw) {
                             arena.series.resize(saved_ser); arena.points.resize(saved_pts); arena.levels.resize(saved_lvl); arena.trades.resize(saved_trd);
                             var d = ScriptDiag { ok: false, line_num: line_num, .. };
                             d.message.append("invalid input default value");
                             return d;
                         }
+                        var def_v = def_v_raw;
+                        if ov0_name.len > 0 && lhs == ov0_name { def_v = if is_int { floor(ov0_val + 0.5) } else { ov0_val }; }
+                        else if ov1_name.len > 0 && lhs == ov1_name { def_v = if is_int { floor(ov1_val + 0.5) } else { ov1_val }; }
                         let vi = env.var_count;
                         env.vars[vi].name.clear(); env.vars[vi].name.append(lhs);
                         env.vars[vi].is_scalar = true;

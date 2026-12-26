@@ -10,6 +10,7 @@ import math;
 import kt_core.model.ohlcv;
 import kt_core.indicators.math_ops;
 import kt_core.risk.portfolio_risk;
+import kt_core.scripting.engine;
 import .simulator;
 
 root struct ParamGrid2D {
@@ -316,4 +317,181 @@ fn run_monte_carlo_trades(
     rep.pnl_p95_pct = pnls[clamp((runs * 95) / 100, 0, runs - 1)];
     rep.ruin_prob_pct = (ruin_hits / runs) * 100.0;
     rep
+}
+
+// ── P4 Generalized Pine v2 2D Parameter Sensitivity Plateau & Walk-Forward Optimization ──
+
+fn build_3_param_candidates(base_v: f64, is_int: bool, out: i64[3]&) {
+    if is_int {
+        let mid = max(2, floor(base_v + 0.5) as i64);
+        let lo = max(1, min(mid - 1, floor(mid * 0.65) as i64));
+        let hi = max(mid + 1, floor(mid * 1.35 + 0.5) as i64);
+        out[0] = lo; out[1] = mid; out[2] = hi;
+    } else {
+        // Store scaled x100 integers in ParamGrid2D display labels
+        let mid = max(1, floor(base_v * 100.0 + 0.5) as i64);
+        out[0] = max(1, floor(mid * 0.70) as i64);
+        out[1] = mid;
+        out[2] = max(mid + 1, floor(mid * 1.30 + 0.5) as i64);
+    }
+}
+
+fn run_pine_param_grid_2d(
+    source: const u8[:],
+    bars: const kt_model::OHLCV[:],
+    cfg: const BacktestConfig&,
+    out: ParamGrid2D&,
+) -> bool {
+    var probe_arena = kt_model::IndicatorArena { .. };
+    var probe_inst = kt_model::IndicatorInstance { .. };
+    var probe_an = BacktestAnalytics { .. };
+    var ins: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+    var inc: i64 = 0;
+    let d0 = kt_script::run_pine_strategy_institutional(source, bars, cfg, kt_script::PineLimits { .. }, probe_inst, probe_arena, probe_an, ins, inc);
+    if !d0.ok || inc < 2 { return false; }
+
+    var p0_c: i64[3] = [0; 3];
+    var p1_c: i64[3] = [0; 3];
+    build_3_param_candidates(ins[0].value, ins[0].is_int, p0_c);
+    build_3_param_candidates(ins[1].value, ins[1].is_int, p1_c);
+
+    out.p1_vals.clear(); out.p2_vals.clear();
+    out.sharpe_grid.clear(); out.pnl_grid.clear(); out.dd_grid.clear();
+    out.rows = 3; out.cols = 3;
+    out.best_r = 0; out.best_c = 0; out.best_sharpe = -1e9; out.plateau_score = 0.0;
+    for r in 0..3 { out.p1_vals.push(p0_c[r]); }
+    for c in 0..3 { out.p2_vals.push(p1_c[c]); }
+
+    var tmp_arena = kt_model::IndicatorArena { .. };
+    var tmp_inst = kt_model::IndicatorInstance { .. };
+    var an = BacktestAnalytics { .. };
+    var dummy_in: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+    var dummy_cnt: i64 = 0;
+
+    for r in 0..3 {
+        let v0 = if ins[0].is_int { p0_c[r] as f64 } else { p0_c[r] / 100.0 };
+        for c in 0..3 {
+            let v1 = if ins[1].is_int { p1_c[c] as f64 } else { p1_c[c] / 100.0 };
+            kt_model::indicator_arena_clear_outputs(tmp_arena);
+            let dr = kt_script::run_pine_strategy_institutional(
+                source, bars, cfg, kt_script::PineLimits { .. },
+                tmp_inst, tmp_arena, an, dummy_in, dummy_cnt,
+                ins[0].name[..], v0, ins[1].name[..], v1,
+            );
+            let sh = if dr.ok { an.sharpe_ratio } else { -10.0 };
+            let pn = if dr.ok { an.net_pnl_pct } else { -100.0 };
+            let dd = if dr.ok { an.max_drawdown_pct } else { 100.0 };
+            out.sharpe_grid.push(sh);
+            out.pnl_grid.push(pn);
+            out.dd_grid.push(dd);
+            if sh > out.best_sharpe {
+                out.best_sharpe = sh;
+                out.best_r = r;
+                out.best_c = c;
+            }
+        }
+    }
+
+    // Plateau robustness score = neighborhood average Sharpe / peak Sharpe in [0, 1]
+    if out.best_sharpe > 1e-6 {
+        var n_sum: f64 = 0.0;
+        var n_cnt: i64 = 0;
+        for dr in -1..2 {
+            for dc in -1..2 {
+                let rr = out.best_r + dr;
+                let cc = out.best_c + dc;
+                if rr >= 0 && rr < 3 && cc >= 0 && cc < 3 {
+                    n_sum += max(0.0, out.sharpe_grid[rr * 3 + cc]);
+                    n_cnt += 1;
+                }
+            }
+        }
+        if n_cnt > 0 { out.plateau_score = clamp((n_sum / n_cnt) / out.best_sharpe, 0.0, 1.0); }
+    }
+    true
+}
+
+fn run_pine_walk_forward(
+    source: const u8[:],
+    bars: const kt_model::OHLCV[:],
+    fold_count_in: i64,
+    is_pct_in: i64,
+    cfg: const BacktestConfig&,
+    out: WalkForwardReport&,
+) -> bool {
+    out.folds.clear();
+    out.oos_net_pnl_pct = 0.0;
+    out.oos_max_dd_pct = 0.0;
+    out.oos_trades = 0;
+    out.wfe_ratio = 0.0;
+
+    var probe_arena = kt_model::IndicatorArena { .. };
+    var probe_inst = kt_model::IndicatorInstance { .. };
+    var probe_an = BacktestAnalytics { .. };
+    var ins: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+    var inc: i64 = 0;
+    let d0 = kt_script::run_pine_strategy_institutional(source, bars, cfg, kt_script::PineLimits { .. }, probe_inst, probe_arena, probe_an, ins, inc);
+    if !d0.ok || inc < 2 { return false; }
+
+    let fc = clamp(fold_count_in, 2, 6);
+    let is_pct = clamp(is_pct_in, 50, 85);
+    let win_len = bars.len / fc;
+    if win_len < 24 { return false; }
+
+    var grid = ParamGrid2D { .. };
+    var tmp_arena = kt_model::IndicatorArena { .. };
+    var tmp_inst = kt_model::IndicatorInstance { .. };
+    var an_is = BacktestAnalytics { .. };
+    var an_oos = BacktestAnalytics { .. };
+    var dummy_in: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+    var dummy_cnt: i64 = 0;
+
+    var comp_oos_eq: f64 = 1.0;
+    var comp_is_eq: f64 = 1.0;
+    var peak_oos: f64 = 1.0;
+    var max_dd: f64 = 0.0;
+
+    for f in 0..fc {
+        let w_start = f * win_len;
+        let w_end = if f + 1 == fc { bars.len } else { w_start + win_len };
+        let w_sz = w_end - w_start;
+        if w_sz < 12 { continue; }
+        let sp = wfo_split_point(min(w_sz, 100000), is_pct);
+        let is_bars = bars[w_start..(w_start + sp)];
+        let oos_bars = bars[(w_start + sp)..w_end];
+        if !run_pine_param_grid_2d(source, is_bars, cfg, grid) { continue; }
+
+        let p0_i = grid.p1_vals[grid.best_r];
+        let p1_i = grid.p2_vals[grid.best_c];
+        let v0 = if ins[0].is_int { p0_i as f64 } else { p0_i / 100.0 };
+        let v1 = if ins[1].is_int { p1_i as f64 } else { p1_i / 100.0 };
+
+        kt_model::indicator_arena_clear_outputs(tmp_arena);
+        let _ = kt_script::run_pine_strategy_institutional(source, is_bars, cfg, kt_script::PineLimits { .. }, tmp_inst, tmp_arena, an_is, dummy_in, dummy_cnt, ins[0].name[..], v0, ins[1].name[..], v1);
+        kt_model::indicator_arena_clear_outputs(tmp_arena);
+        let _ = kt_script::run_pine_strategy_institutional(source, oos_bars, cfg, kt_script::PineLimits { .. }, tmp_inst, tmp_arena, an_oos, dummy_in, dummy_cnt, ins[0].name[..], v0, ins[1].name[..], v1);
+
+        comp_is_eq *= max(0.01, 1.0 + an_is.net_pnl_pct / 100.0);
+        comp_oos_eq *= max(0.01, 1.0 + an_oos.net_pnl_pct / 100.0);
+        if comp_oos_eq > peak_oos { peak_oos = comp_oos_eq; }
+        let fold_dd = ((peak_oos - comp_oos_eq) / peak_oos) * 100.0;
+        if fold_dd > max_dd { max_dd = fold_dd; }
+        if an_oos.max_drawdown_pct > max_dd { max_dd = an_oos.max_drawdown_pct; }
+        out.oos_trades += an_oos.total_trades;
+
+        out.folds.push(WalkForwardFold {
+            fold_idx: f, is_start: w_start, is_end: w_start + sp,
+            oos_start: w_start + sp, oos_end: w_end,
+            chosen_fast: p0_i, chosen_slow: p1_i,
+            is_net_pnl_pct: an_is.net_pnl_pct,
+            oos_net_pnl_pct: an_oos.net_pnl_pct,
+            oos_max_dd_pct: an_oos.max_drawdown_pct,
+            oos_trades: an_oos.total_trades,
+        });
+    }
+    out.oos_net_pnl_pct = (comp_oos_eq - 1.0) * 100.0;
+    out.oos_max_dd_pct = max_dd;
+    let is_tot = (comp_is_eq - 1.0) * 100.0;
+    if abs(is_tot) > 1e-6 { out.wfe_ratio = out.oos_net_pnl_pct / is_tot; }
+    out.folds.len > 0
 }

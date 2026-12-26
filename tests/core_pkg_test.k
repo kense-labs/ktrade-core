@@ -289,3 +289,107 @@ fn test_p3_paper_oms_formula_spread_and_screener() {
     kt_screen::sort_scan_rows(rows);
     assert(rows.len == 2 && abs(rows[0].composite_score) >= abs(rows[1].composite_score));
 }
+
+fn test_p4_options_seasonality_statarb_stress_and_pine_opt() {
+    // 1. BSM Put-Call Parity (< 1e-6), Finite-Difference Greeks (< 1e-5), Newton IV inversion (< 1e-6)
+    let spot = 85000.0;
+    let k = 88000.0;
+    let t_yr = 30.0 / 365.0;
+    let r = 0.045;
+    let iv = 0.62;
+    let gc = kt_options::bsm_price_and_greeks(spot, k, t_yr, r, iv, true);
+    let gp = kt_options::bsm_price_and_greeks(spot, k, t_yr, r, iv, false);
+    let parity_err = abs((gc.price - gp.price) - (spot - k * exp(-r * t_yr)));
+    assert(parity_err < 1e-6);
+    assert(abs((gc.delta - gp.delta) - 1.0) < 1e-6);
+
+    // Central finite-difference Greeks verification
+    let ds = 1.0;
+    let gc_up = kt_options::bsm_price_and_greeks(spot + ds, k, t_yr, r, iv, true);
+    let gc_dn = kt_options::bsm_price_and_greeks(spot - ds, k, t_yr, r, iv, true);
+    let fd_delta = (gc_up.price - gc_dn.price) / (2.0 * ds);
+    let fd_gamma = (gc_up.price - 2.0 * gc.price + gc_dn.price) / (ds * ds);
+    assert(abs(gc.delta - fd_delta) < 1e-5);
+    assert(abs(gc.gamma - fd_gamma) < 1e-6);
+    let div = 0.001;
+    let gc_vu = kt_options::bsm_price_and_greeks(spot, k, t_yr, r, iv + div, true);
+    let gc_vd = kt_options::bsm_price_and_greeks(spot, k, t_yr, r, iv - div, true);
+    let fd_vega = ((gc_vu.price - gc_vd.price) / (2.0 * div)) / 100.0;
+    assert(abs(gc.vega_1pct - fd_vega) / max(1.0, abs(gc.vega_1pct)) < 1e-5);
+
+    let solved_iv, iv_ok = kt_options::bsm_implied_vol(gc.price, spot, k, t_yr, r, true);
+    assert(iv_ok && abs(solved_iv - iv) < 1e-6);
+
+    // Option chain surface: IV smile, 25D skew, Max Pain, Dealer GEX & Zero-Gamma Flip
+    var cts: kt_options::OptionContract[>..] = [];
+    let now_ms: i64 = 1790000000000;
+    let exp_ms = now_ms + 30 * 86400000;
+    let strikes: f64[7] = [70000.0, 75000.0, 80000.0, 85000.0, 90000.0, 95000.0, 100000.0];
+    for i in 0..7 {
+        let sk = strikes[i];
+        let smile_iv = 0.54 + abs(sk - spot) / spot * 0.45 + (if sk < spot { 0.05 } else { 0.0 });
+        cts.push(kt_options::OptionContract { strike: sk, expiry_ms: exp_ms, is_call: true,  mark_iv: smile_iv, open_int: 120.0 + i * 65.0, .. });
+        cts.push(kt_options::OptionContract { strike: sk, expiry_ms: exp_ms, is_call: false, mark_iv: smile_iv + 0.02, open_int: 450.0 - i * 45.0, .. });
+    }
+    var surf = kt_options::OptionSurfaceSummary { .. };
+    kt_options::analyze_option_chain("BTC", spot, 56.0, now_ms, r, cts[..], surf);
+    assert(surf.rows.len == 7 && surf.atm_iv > 0.4 && surf.max_pain >= 70000.0 && surf.max_pain <= 100000.0);
+    assert(surf.zero_gamma_flip >= 70000.0 && surf.zero_gamma_flip <= 100000.0);
+
+    // 4-leg Iron Condor payoff curve
+    let condor: kt_options::OptionLeg[4] = [
+        kt_options::OptionLeg { strike: 75000.0, is_call: false, is_long: true,  qty: 1.0, premium: 1200.0, iv: 0.60 },
+        kt_options::OptionLeg { strike: 80000.0, is_call: false, is_long: false, qty: 1.0, premium: 2400.0, iv: 0.57 },
+        kt_options::OptionLeg { strike: 90000.0, is_call: true,  is_long: false, qty: 1.0, premium: 2300.0, iv: 0.56 },
+        kt_options::OptionLeg { strike: 95000.0, is_call: true,  is_long: true,  qty: 1.0, premium: 1100.0, iv: 0.59 },
+    ];
+    var pts: kt_options::PayoffPoint[>..] = [];
+    assert(kt_options::eval_option_strategy_payoff(condor[..], spot, t_yr, r, 41, pts));
+    assert(pts.len == 41 && pts[20].exp_pnl > 0.0 && pts[0].exp_pnl < 0.0 && pts[40].exp_pnl < 0.0);
+
+    // 2. Calendar Seasonality Matrix & Stat-Arb Cointegration (OLS beta, Z-Score, OU Half-Life)
+    var b_btc: kt_model::OHLCV[>..] = [];
+    var b_eth: kt_model::OHLCV[>..] = [];
+    kt_data::generate_fixture_bars("BTCUSDT", "1D", 365, b_btc);
+    kt_data::generate_fixture_bars("ETHUSDT", "1D", 365, b_eth);
+    let sea = kt_analytics::compute_seasonality(b_btc[..]);
+    assert(sea.total_samples == 364);
+    var m_cnt: i64 = 0;
+    for m in sea.months {
+        assert(m.win_rate_pct >= 0.0 && m.win_rate_pct <= 100.0);
+        m_cnt += m.count;
+    }
+    assert(m_cnt == 364);
+    let arb = kt_analytics::compute_stat_arb_report(b_eth[..], b_btc[..]);
+    assert(arb.sample_len == 365 && is_finite(arb.hedge_beta) && is_finite(arb.current_zscore));
+
+    // 3. 4 Black-Swan Stress Scenarios (monotonicity under 100% crypto exposure)
+    var stress: kt_risk::StressScenarioResult[4] = [kt_risk::StressScenarioResult { .. }; 4];
+    kt_risk::run_stress_scenarios(10000.0, 1.0, 0.0, 2.0, 4.5, 15.0, stress);
+    assert(stress[0].shock_pnl_pct < stress[2].shock_pnl_pct); // Crypto -30% worse than RateShock for 100% crypto
+    assert(stress[0].breaches_cb);
+    assert(stress[0].stressed_var99_pct >= abs(stress[0].shock_pnl_pct));
+
+    // 4. Generalized Pine v2 2D Parameter Sensitivity Grid & Rolling Walk-Forward Optimization
+    let pine_opt = """
+strategy("Custom Input EMA Cross", overlay=true)
+fast_len = input.int(7, "Fast")
+slow_len = input.int(21, "Slow")
+f = ta.ema(close, fast_len)
+s = ta.ema(close, slow_len)
+plot(f, color=#22C55E)
+plot(s, color=#F59E0B)
+strategy.entry("L", strategy.long, when=ta.crossover(f, s))
+strategy.close("L", when=ta.crossunder(f, s))
+""";
+    var b_h: kt_model::OHLCV[>..] = [];
+    kt_data::generate_fixture_bars("BTCUSDT", "1h", 360, b_h);
+    let cfg = kt_backtest::BacktestConfig { initial_capital: 10000.0, taker_fee_bps: 5.0, slippage_bps: 2.0, .. };
+    var pgrid = kt_backtest::ParamGrid2D { .. };
+    assert(kt_backtest::run_pine_param_grid_2d(pine_opt, b_h[..], cfg, pgrid));
+    assert(pgrid.rows == 3 && pgrid.cols == 3 && pgrid.sharpe_grid.len == 9);
+    assert(pgrid.p1_vals[1] == 7 && pgrid.p2_vals[1] == 21);
+    var pwfo = kt_backtest::WalkForwardReport { .. };
+    assert(kt_backtest::run_pine_walk_forward(pine_opt, b_h[..], 3, 70, cfg, pwfo));
+    assert(pwfo.folds.len == 3);
+}

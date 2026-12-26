@@ -24,5 +24,7 @@ import kt_core.backtest.simulator;
 import kt_core.backtest.optimizer;
 import kt_core.execution.paper_oms;
 import kt_core.screener.scanner;
+import kt_core.options.black_scholes;
+import kt_core.analytics.seasonality;
 import kt_core.data.bar_store;
 import kt_core.data.fixture_provider;

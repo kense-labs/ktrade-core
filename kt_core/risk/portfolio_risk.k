@@ -240,3 +240,71 @@ fn compute_portfolio_risk(
     out.var_99_pct = v99;
     out.cvar_99_pct = cv99;
 }
+
+// ── P4 Institutional Black-Swan Stress Testing (Correlation Breakdown -> 0.95) ──
+
+struct StressScenarioResult {
+    name:              u8[..24] = "",
+    shock_pnl_pct:     f64 = 0.0,
+    shock_pnl_usd:     f64 = 0.0,
+    stressed_var99_pct:f64 = 0.0,
+    breaches_cb:       bool = false,
+}
+
+fn stress_scenario_index(idx: i64) -> i64
+    ensures bounded: result >= 0 && result < 4
+{
+    if idx < 0 { return 0; }
+    if idx >= 4 { return 3; }
+    idx
+}
+
+fn stress_loss_nonneg(loss_bps: i64) -> i64
+    ensures non_neg: result >= 0
+{
+    if loss_bps < 0 { 0 } else { loss_bps }
+}
+
+// Evaluate 4 institutional crisis scenarios (crypto crash, equity crash, rate shock, liquidity freeze)
+// under correlation breakdown (rho -> 0.95) and compare directly against circuit-breaker drawdown limit.
+fn run_stress_scenarios(
+    equity_usd: f64,
+    crypto_weight_in: f64,
+    equity_weight_in: f64,
+    gross_leverage_in: f64,
+    base_var99_pct: f64,
+    cb_max_dd_pct: f64,
+    out: StressScenarioResult[4]&,
+) {
+    let eq = max(0.0, equity_usd);
+    let cw = clamp(crypto_weight_in, 0.0, 1.0);
+    let ew = clamp(equity_weight_in, 0.0, 1.0);
+    let lev = clamp(gross_leverage_in, 0.0, 20.0);
+    let bvar = max(0.0, base_var99_pct);
+    let cb = max(1.0, cb_max_dd_pct);
+
+    let names: (const u8[:])[4] = ["Crypto -30% (r=.95)", "Equity -20% Crash", "Rates +200bp Shock", "Liquidity Gap -12%"];
+    let c_shocks: f64[4] = [30.0, 15.0, 12.0, 12.0];
+    let e_shocks: f64[4] = [8.0,  20.0, 14.0, 12.0];
+    let v_mults:  f64[4] = [2.8,  2.4,  1.9,  3.0];
+
+    for i in 0..4 {
+        let si = stress_scenario_index(i);
+        // Correlation breakdown amplifies joint tail impact when both sleeves are active
+        let corr_amp = if cw > 0.05 && ew > 0.05 { 1.12 } else { 1.0 };
+        let raw_loss = (cw * c_shocks[si] + ew * e_shocks[si]) * lev * corr_amp;
+        let loss_bps = stress_loss_nonneg(floor(raw_loss * 100.0 + 0.5) as i64);
+        let loss_pct = min(100.0, loss_bps / 100.0);
+        let svar = min(100.0, max(loss_pct, bvar * v_mults[si]));
+
+        var r = StressScenarioResult {
+            shock_pnl_pct: -loss_pct,
+            shock_pnl_usd: -(eq * (loss_pct / 100.0)),
+            stressed_var99_pct: svar,
+            breaches_cb: loss_pct >= cb,
+            ..
+        };
+        r.name.append(names[si]);
+        out[si] = r;
+    }
+}
