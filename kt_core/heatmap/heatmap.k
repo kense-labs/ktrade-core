@@ -8,6 +8,93 @@ import std;
 import math;
 import kt_core.theme.palette;
 import kt_core.model.ohlcv;
+import kt_core.orderflow.orderbook;
+
+const MAX_DEPTH_SLICES: i64 = 160;
+const DEPTH_SNAP_LEVELS: i64 = 32;
+
+struct DepthSnapshotSlice {
+    time_ms: i64 = 0,
+    bid_px:  f64[32] = [0.0; 32],
+    bid_qty: f32[32] = [0.0; 32],
+    bid_n:   i32 = 0,
+    ask_px:  f64[32] = [0.0; 32],
+    ask_qty: f32[32] = [0.0; 32],
+    ask_n:   i32 = 0,
+    max_qty: f32 = 0.0,
+}
+
+root struct DepthHistoryRing {
+    slices:  DepthSnapshotSlice[>..] = [],
+    head:    i64 = 0,
+    count:   i64 = 0,
+    version: u64 = 0,
+}
+
+fn depth_ring_next_head(head: i64) -> i64
+    requires head >= 0 && head < 160
+    ensures result >= 0 && result < 160
+    ensures (head + 1 < 160) == (result == head + 1)
+    ensures (head == 159) == (result == 0)
+{
+    if head + 1 < 160 { head + 1 } else { 0 }
+}
+
+fn depth_ring_slot_index(count: i64, head: i64, logical_pos: i64) -> i64
+    requires count >= 1 && count <= 160
+    requires head >= 0 && head < 160
+    requires logical_pos >= 0 && logical_pos < count
+    ensures result >= 0 && result < 160
+{
+    if count < 160 {
+        return logical_pos;
+    }
+    let idx = head + logical_pos;
+    if idx >= 160 { idx - 160 } else { idx }
+}
+
+fn depth_ring_clear(ring: DepthHistoryRing&) {
+    ring.slices.clear();
+    ring.head = 0;
+    ring.count = 0;
+    ring.version += 1;
+}
+
+fn depth_ring_record(ring: DepthHistoryRing&, ob: const kt_orderflow::OrderBookL2&) {
+    if !ob.synced || (ob.bid_count == 0 && ob.ask_count == 0) {
+        return;
+    }
+    var snap = DepthSnapshotSlice { time_ms: ob.timestamp_ms, .. };
+    let bn = min(ob.bid_count, DEPTH_SNAP_LEVELS);
+    let an = min(ob.ask_count, DEPTH_SNAP_LEVELS);
+    var peak: f32 = 0.0;
+    for i in 0..bn {
+        snap.bid_px[i] = ob.bids[i].price;
+        let q = max(0.0, ob.bids[i].qty) as f32;
+        snap.bid_qty[i] = q;
+        if q > peak { peak = q; }
+    }
+    for i in 0..an {
+        snap.ask_px[i] = ob.asks[i].price;
+        let q = max(0.0, ob.asks[i].qty) as f32;
+        snap.ask_qty[i] = q;
+        if q > peak { peak = q; }
+    }
+    snap.bid_n = bn as i32;
+    snap.ask_n = an as i32;
+    snap.max_qty = peak;
+
+    if ring.slices.len < MAX_DEPTH_SLICES {
+        ring.slices.push(snap);
+        ring.count = ring.slices.len;
+        ring.head = if ring.slices.len < MAX_DEPTH_SLICES { ring.slices.len } else { 0 };
+    } else {
+        ring.slices[ring.head] = snap;
+        ring.head = depth_ring_next_head(ring.head);
+        ring.count = MAX_DEPTH_SLICES;
+    }
+    ring.version += 1;
+}
 
 fn channel_byte(channel: f32) -> u8 {
     // Quantize in floating point before the checked conversion to RGBA8.
@@ -22,19 +109,21 @@ enum HeatmapRamp {
 }
 
 root struct HeatmapSurface {
-    enabled:    bool = false,
-    ramp:       HeatmapRamp = HeatmapRamp.Vela,
-    opacity:    f32 = 0.65,
-    width:      i32 = 160,
-    height:     i32 = 96,
-    pixels:     u8[>..] = [],
-    version:    u64 = 0,
-    cache_i0:   i64 = -1,
-    cache_i1:   i64 = -1,
-    cache_len:  i64 = -1,
-    cache_min:  f64 = 0.0,
-    cache_max:  f64 = 0.0,
-    cache_ramp: i32 = -1,
+    enabled:      bool = false,
+    is_live_l2:   bool = false,
+    ramp:         HeatmapRamp = HeatmapRamp.Vela,
+    opacity:      f32 = 0.65,
+    width:        i32 = 160,
+    height:       i32 = 96,
+    pixels:       u8[>..] = [],
+    version:      u64 = 0,
+    cache_i0:     i64 = -1,
+    cache_i1:     i64 = -1,
+    cache_len:    i64 = -1,
+    cache_min:    f64 = 0.0,
+    cache_max:    f64 = 0.0,
+    cache_ramp:   i32 = -1,
+    cache_l2_ver: u64 = 0,
 }
 
 fn ramp_color(ramp: HeatmapRamp, t_in: f32) -> kt_theme::Rgba {
@@ -154,11 +243,98 @@ fn rebuild_heatmap_texture(
             hm.pixels[off + 3] = channel_byte(col.a);
         }
     }
+    hm.is_live_l2 = false;
     hm.cache_i0 = i0;
     hm.cache_i1 = i1;
     hm.cache_len = bars.len;
     hm.cache_min = min_p;
     hm.cache_max = max_p;
     hm.cache_ramp = ramp_ord;
+    hm.cache_l2_ver = 0;
+    hm.version += 1;
+}
+
+// Rasterize REAL time-series L2 order-book depth history onto the GPU RGBA8 heatmap texture.
+// Falls back to synthetic mode (with `is_live_l2 = false`) when no live L2 snapshots exist.
+fn rebuild_heatmap_from_l2(
+    hm: HeatmapSurface&,
+    ring: const DepthHistoryRing&,
+    bars: const kt_model::OHLCV[:],
+    i0: i64,
+    i1: i64,
+    min_p: f64,
+    max_p: f64,
+) {
+    if !hm.enabled || max_p <= min_p { return; }
+    if ring.count <= 0 || ring.slices.len == 0 {
+        rebuild_heatmap_texture(hm, bars, i0, i1, min_p, max_p);
+        return;
+    }
+
+    let ramp_ord: i32 = match hm.ramp { Vela => 0, Inferno => 1, Viridis => 2, Plasma => 3 };
+    let w = hm.width as i64;
+    let h = hm.height as i64;
+    let total_bytes = w * h * 4;
+    if hm.is_live_l2 && hm.pixels.len == total_bytes && hm.cache_l2_ver == ring.version
+       && hm.cache_ramp == ramp_ord && abs(hm.cache_min - min_p) < 1e-9 && abs(hm.cache_max - max_p) < 1e-9 {
+        return;
+    }
+    if hm.pixels.len != total_bytes {
+        hm.pixels.resize(total_bytes, 0);
+    }
+
+    // Compute peak quantity across active L2 history for log-scale normalization
+    var global_peak: f32 = 1e-6;
+    for s in 0..ring.count {
+        let idx = depth_ring_slot_index(ring.count, ring.head, s);
+        if ring.slices[idx].max_qty > global_peak {
+            global_peak = ring.slices[idx].max_qty;
+        }
+    }
+    let log_denom = max(1e-5, log(1.0 + (global_peak as f64))) as f32;
+    let span = max_p - min_p;
+    let band_sigma = max(1e-9, (span / h) * 1.35);
+
+    for px in 0..w {
+        // Right-aligned live history: newest snapshots sit at the right edge of the chart
+        let s_pos = (px * ring.count) / max(1, w);
+        let s_clamped = clamp(s_pos, 0, ring.count - 1);
+        let ring_idx = depth_ring_slot_index(ring.count, ring.head, s_clamped);
+        let snap = ring.slices[ring_idx];
+
+        for py in 0..h {
+            let price = max_p - ((py + 0.5) / h) * span;
+            var qty_acc: f32 = 0.0;
+            for k in 0..(snap.bid_n as i64) {
+                let d = abs(price - snap.bid_px[k]) / band_sigma;
+                if d < 2.2 {
+                    qty_acc += snap.bid_qty[k] * (exp(-(d * d) * 0.65) as f32);
+                }
+            }
+            for k in 0..(snap.ask_n as i64) {
+                let d = abs(price - snap.ask_px[k]) / band_sigma;
+                if d < 2.2 {
+                    qty_acc += snap.ask_qty[k] * (exp(-(d * d) * 0.65) as f32);
+                }
+            }
+            let intensity = clamp((log(1.0 + (qty_acc as f64)) as f32) / log_denom, 0.0, 1.0);
+            let top_fade: f32 = if py < (h / 8) { (py as f32) / (h / 8) } else { 1.0 };
+            let col = ramp_color(hm.ramp, intensity * top_fade);
+            let off = (py * w + px) * 4;
+            hm.pixels[off + 0] = channel_byte(col.r);
+            hm.pixels[off + 1] = channel_byte(col.g);
+            hm.pixels[off + 2] = channel_byte(col.b);
+            hm.pixels[off + 3] = channel_byte(col.a);
+        }
+    }
+
+    hm.is_live_l2 = true;
+    hm.cache_i0 = i0;
+    hm.cache_i1 = i1;
+    hm.cache_len = bars.len;
+    hm.cache_min = min_p;
+    hm.cache_max = max_p;
+    hm.cache_ramp = ramp_ord;
+    hm.cache_l2_ver = ring.version;
     hm.version += 1;
 }

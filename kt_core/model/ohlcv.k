@@ -16,6 +16,8 @@ struct OHLCV {
     low:    f64 = 0.0,
     close:  f64 = 0.0,
     volume: f64 = 0.0,
+    taker_buy_vol: f64 = 0.0,
+    trade_count:   i64 = 0,
 }
 
 enum PriceStyle {
@@ -29,6 +31,9 @@ enum PriceStyle {
     Baseline,
     Columns,
     HeikinAshi,
+    Renko,
+    RangeBars,
+    VolumeBars,
 }
 
 enum ScaleMode {
@@ -126,13 +131,42 @@ struct TradeMark {
     label:      u8[..32] = "",
 }
 
+enum TimelineEventKind {
+    Macro,
+    Earnings,
+    Filing10K,
+    Filing10Q,
+    Filing8K,
+    Funding,
+    Alert,
+}
+
 struct TimelineMark {
     id:         i64 = 0,
     time:       i64 = 0,
+    kind:       TimelineEventKind = TimelineEventKind.Macro,
     label:      u8[..8] = "",
     title:      u8[..64] = "",
     detail:     u8[..128] = "",
     color:      kt_theme::Rgba = kt_theme::Rgba { .. },
+}
+
+struct AggTrade {
+    time_ms:        i64 = 0,
+    price:          f64 = 0.0,
+    qty:            f64 = 0.0,
+    is_buyer_maker: bool = false,
+    trade_id:       i64 = 0,
+}
+
+struct DerivativePoint {
+    time_ms:          i64 = 0,
+    funding_rate:     f64 = 0.0,
+    open_interest:    f64 = 0.0,
+    mark_price:       f64 = 0.0,
+    oracle_price:     f64 = 0.0,
+    basis_bps:        f64 = 0.0,
+    long_short_ratio: f64 = 0.0,
 }
 
 struct IndicatorParam {
@@ -293,7 +327,46 @@ fn price_style_name(s: PriceStyle) -> const u8[:] {
         Baseline      => "Baseline",
         Columns       => "Columns",
         HeikinAshi    => "Heikin Ashi",
+        Renko         => "Renko",
+        RangeBars     => "Range Bars",
+        VolumeBars    => "Volume Bars",
     }
+}
+
+fn price_style_ord(s: PriceStyle) -> i32
+    ensures result >= 0 && result <= 12
+{
+    match s {
+        Candles       => 0,
+        HollowCandles => 1,
+        Bars          => 2,
+        Line          => 3,
+        LineMarkers   => 4,
+        StepLine      => 5,
+        Area          => 6,
+        Baseline      => 7,
+        Columns       => 8,
+        HeikinAshi    => 9,
+        Renko         => 10,
+        RangeBars     => 11,
+        VolumeBars    => 12,
+    }
+}
+
+fn price_style_from_ord(ord: i32) -> PriceStyle {
+    if ord == 1  { return PriceStyle.HollowCandles; }
+    if ord == 2  { return PriceStyle.Bars; }
+    if ord == 3  { return PriceStyle.Line; }
+    if ord == 4  { return PriceStyle.LineMarkers; }
+    if ord == 5  { return PriceStyle.StepLine; }
+    if ord == 6  { return PriceStyle.Area; }
+    if ord == 7  { return PriceStyle.Baseline; }
+    if ord == 8  { return PriceStyle.Columns; }
+    if ord == 9  { return PriceStyle.HeikinAshi; }
+    if ord == 10 { return PriceStyle.Renko; }
+    if ord == 11 { return PriceStyle.RangeBars; }
+    if ord == 12 { return PriceStyle.VolumeBars; }
+    PriceStyle.Candles
 }
 
 fn copy_str32(dst: u8[..32]&, src: const u8[:]) {

@@ -9,6 +9,7 @@ import std;
 import math;
 import kt_core.theme.palette;
 import kt_core.model.ohlcv;
+import kt_core.orderflow.footprint;
 import .math_ops;
 
 struct IndicatorSpec {
@@ -130,9 +131,11 @@ fn indicator_catalog(out: IndicatorSpec[>..]&) {
     push_spec(out, "mass_idx",    "Mass Index",                     "MI",     "Volatility", false, 9.0,  25.0,0.0, purple, gray, gray);
     push_spec(out, "rvi",         "Relative Volatility Index",      "RVI",    "Volatility", false, 14.0, 0.0, 0.0, purple, gray, gray);
 
-    // ── Volume (10) ──
+    // ── Volume & Orderflow (13) ──
     push_spec(out, "obv",         "On Balance Volume (OBV)",        "OBV",    "Volume", false, 1.0,  0.0, 0.0, blue, gray, gray);
     push_spec(out, "cvd",         "Cumulative Volume Delta (CVD)",  "CVD",    "Volume", false, 1.0,  0.0, 0.0, teal, red, gray);
+    push_spec(out, "vol_delta",   "Bar Volume Delta (Buy - Sell)",  "Delta",  "Volume", false, 1.0,  0.0, 0.0, teal, red, gray);
+    push_spec(out, "tpo_profile", "TPO Market Profile (POC/VA)",    "TPO",    "Volume", true,  24.0, 6.0, 0.0, yellow, blue, gray);
     push_spec(out, "cmf",         "Chaikin Money Flow (CMF)",       "CMF",    "Volume", false, 20.0, 0.0, 0.0, teal, gray, gray);
     push_spec(out, "adl",         "Accumulation / Distribution",    "ADL",    "Volume", false, 1.0,  0.0, 0.0, teal, gray, gray);
     push_spec(out, "efi",         "Elder's Force Index",            "EFI",    "Volume", false, 13.0, 0.0, 0.0, red, gray, gray);
@@ -732,14 +735,33 @@ fn evaluate_indicator_instance(inst: kt_model::IndicatorInstance&, bars: const k
         }
         arena_push_series(arena, inst.short_title[..], kt_model::PlotKind.Line, c0, c0, 1.6, s0[..]);
 
-    // ── Volume Studies ──
+    // ── Volume & Orderflow Studies ──
+    } else if id == "vol_delta" {
+        for i in 0..n {
+            s0.push(kt_orderflow::compute_bar_delta(bars[i]));
+        }
+        arena_push_series(arena, "Delta", kt_model::PlotKind.Histogram, c0, c1, 1.0, s0[..]);
+        arena_push_level(arena, 0.0, gray, kt_model::LineStyle.Dashed, "0");
+    } else if id == "tpo_profile" {
+        var prof = kt_orderflow::TpoProfile { .. };
+        kt_orderflow::compute_tpo_profile(bars, max(1, p1), max(12, p0), prof);
+        for _ in 0..n {
+            s0.push(prof.poc_price);
+            s1.push(prof.vah_price);
+            s2.push(prof.val_price);
+        }
+        arena_push_series(arena, "TPO POC", kt_model::PlotKind.Line, c0, c0, 1.8, s0[..]);
+        arena_push_series(arena, "TPO VAH", kt_model::PlotKind.Line, c1, c1, 1.2, s1[..]);
+        arena_push_series(arena, "TPO VAL", kt_model::PlotKind.Line, c1, c1, 1.2, s2[..]);
+        if prof.ib_high > 0.0 {
+            arena_push_level(arena, prof.ib_high, gray, kt_model::LineStyle.Dashed, "IBH");
+            arena_push_level(arena, prof.ib_low,  gray, kt_model::LineStyle.Dashed, "IBL");
+        }
     } else if id == "obv" || id == "adl" || id == "pvt" || id == "cvd" || id == "nvi" || id == "pvi" {
         var acc: f64 = 0.0;
         for i in 0..n {
             if id == "cvd" {
-                let rng = high[i] - low[i];
-                let delta = if rng > 1e-12 { vol[i] * ((2.0 * close[i] - high[i] - low[i]) / rng) } else { 0.0 };
-                acc += delta;
+                acc += kt_orderflow::compute_bar_delta(bars[i]);
             } else if id == "adl" {
                 let rng = high[i] - low[i];
                 let mfm = if rng > 1e-12 { ((close[i] - low[i]) - (high[i] - close[i])) / rng } else { 0.0 };

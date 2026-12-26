@@ -15,5 +15,7 @@ import kt_core.scripting.engine;
 import kt_core.drawings.drawings;
 import kt_core.replay.replay;
 import kt_core.heatmap.heatmap;
+import kt_core.orderflow.orderbook;
+import kt_core.orderflow.footprint;
 import kt_core.data.bar_store;
 import kt_core.data.fixture_provider;
