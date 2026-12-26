@@ -120,3 +120,113 @@ fn test_orderbook_footprint_heatmap_and_styles() {
     kt_ind::evaluate_indicator_instance(tpo, bars[..], arena);
     assert(tpo.series_len == 3);
 }
+
+fn test_p2_verified_risk_portfolio_backtest_wfo_and_pine_v2() {
+    // 1. Formally verified position sizer, Kelly clamp, liquidation & circuit breaker
+    assert(kt_risk::risk_budget_cents(1000000, 100) == 10000); // $10,000 * 1% = $100
+    assert(kt_risk::kelly_fraction_bps(0.40, 1.0, 0.5, 2500) == 0); // negative edge -> 0
+    assert(kt_risk::kelly_fraction_bps(0.60, 2.0, 0.5, 2500) == 2000); // full=0.40, half=0.20 = 2000bp
+    assert(kt_risk::circuit_breaker_allow(100, 300, 400, 1000, 200, 500));
+    assert(!kt_risk::circuit_breaker_allow(300, 300, 400, 1000, 200, 500)); // daily loss tripped
+    assert(!kt_risk::circuit_breaker_allow(100, 300, 1000, 1000, 200, 500)); // max dd tripped
+
+    let plan = kt_risk::compute_fixed_risk_size(10000.0, 100, 100.0, 98.0, 106.0, 2.0, 0.005, true);
+    assert(plan.allowed && abs(plan.qty - 50.0) < 1e-6 && abs(plan.risk_amount - 100.0) < 1e-6 && abs(plan.rr_ratio - 3.0) < 1e-6);
+    // Reject stop placed beyond isolated liquidation price at 20x leverage
+    let bad_plan = kt_risk::compute_fixed_risk_size(10000.0, 100, 100.0, 90.0, 120.0, 20.0, 0.005, true);
+    assert(!bad_plan.allowed);
+
+    // 2. Multi-asset Portfolio Risk: Correlation Matrix, Beta, Historical VaR & CVaR
+    var b_btc: kt_model::OHLCV[>..] = [];
+    var b_eth: kt_model::OHLCV[>..] = [];
+    var b_nvda: kt_model::OHLCV[>..] = [];
+    kt_data::generate_fixture_bars("BTCUSDT", "1D", 180, b_btc);
+    kt_data::generate_fixture_bars("ETHUSDT", "1D", 180, b_eth);
+    kt_data::generate_fixture_bars("NVDA", "1D", 180, b_nvda);
+    var r0: f64[>..] = []; var r1: f64[>..] = []; var r2: f64[>..] = [];
+    kt_risk::compute_returns_from_bars(b_btc[..], r0);
+    kt_risk::compute_returns_from_bars(b_eth[..], r1);
+    kt_risk::compute_returns_from_bars(b_nvda[..], r2);
+    var flat: f64[>..] = [];
+    var offs: i64[>..] = [0, r0.len, r0.len + r1.len];
+    var lens: i64[>..] = [r0.len, r1.len, r2.len];
+    var wts: f64[>..] = [0.5, 0.3, 0.2];
+    for v in r0 { flat.push(v); }
+    for v in r1 { flat.push(v); }
+    for v in r2 { flat.push(v); }
+    var pr = kt_risk::PortfolioRiskReport { .. };
+    kt_risk::compute_portfolio_risk(flat[..], offs[..], lens[..], wts[..], 0, 365.0, pr);
+    assert(pr.asset_count == 3 && pr.corr_matrix.len == 9);
+    assert(abs(pr.corr_matrix[0] - 1.0) < 1e-9 && abs(pr.corr_matrix[4] - 1.0) < 1e-9);
+    assert(abs(pr.corr_matrix[1] - pr.corr_matrix[3]) < 1e-9); // symmetric
+    assert(abs(pr.betas[0] - 1.0) < 1e-9);
+    assert(pr.cvar_95_pct >= pr.var_95_pct && pr.var_95_pct > 0.0);
+    assert(pr.cvar_99_pct >= pr.var_99_pct && pr.var_99_pct >= pr.var_95_pct);
+
+    // 3. Pine v2 (lookback close[1], logical and/or/not, ta.cvd, ta.bb_upper, request.security, strategy.exit)
+    //    + Institutional friction Backtester v2
+    var bars: kt_model::OHLCV[>..] = [];
+    kt_data::generate_fixture_bars("BTCUSDT", "1h", 360, bars);
+    let pine_v2 = """
+strategy("Pine v2 MTF Institutional", overlay=true)
+fast = ta.ema(close, 5)
+slow = ta.ema(close, 14)
+htf_c = request.security("4h", close)
+mom = close > close[1] and ta.delta() > 0
+bb_u = ta.bb_upper(close, 20, 2.0)
+bb_l = ta.bb_lower(close, 20, 2.0)
+cv = ta.cvd()
+plot(fast, color=#22C55E)
+plot(htf_c, color=#38BDF8)
+strategy.exit("XL", stop_pct=2.5, limit_pct=5.0, trail_pct=3.0)
+strategy.entry("Long", strategy.long, when=ta.crossover(fast, slow) and not (close < bb_l))
+strategy.close("Long", when=ta.crossunder(fast, slow) or close < close[2])
+""";
+    var arena = kt_model::IndicatorArena { .. };
+    var inst = kt_model::IndicatorInstance { .. };
+    var an = kt_backtest::BacktestAnalytics { .. };
+    var ins: kt_script::PineInputSpec[8] = [kt_script::PineInputSpec { .. }; 8];
+    var inc: i64 = 0;
+    let cfg = kt_backtest::BacktestConfig {
+        initial_capital: 10000.0,
+        taker_fee_bps: 5.0,
+        slippage_bps: 3.0,
+        risk_per_trade_bps: 100,
+        ..
+    };
+    let diag = kt_script::run_pine_strategy_institutional(pine_v2, bars[..], cfg, kt_script::PineLimits { .. }, inst, arena, an, ins, inc);
+    assert(diag.ok);
+    assert(inst.series_len == 2);
+    assert(an.equity_curve.len == bars.len);
+    assert(an.drawdown_curve.len == bars.len);
+    assert(an.total_trades >= 1);
+    assert(an.total_fees > 0.0);
+    assert(an.exposure_pct > 0.0);
+    // Verify request.security("4h", close) is strictly causal: initial bars before first completed 4h bar are invalid, later bars valid
+    let htf_ser = arena.series[1];
+    assert(htf_ser.point_len == bars.len);
+    assert(!arena.points[htf_ser.point_start].valid);
+    assert(arena.points[htf_ser.point_start + bars.len - 1].valid);
+
+    // 4. 2D Parameter Grid + Walk-Forward OOS + Monte Carlo Resampling
+    var fasts: i64[>..] = [5, 9, 13];
+    var slows: i64[>..] = [18, 25, 35];
+    var grid = kt_backtest::ParamGrid2D { .. };
+    kt_backtest::run_ema_param_grid_2d(bars[..], fasts[..], slows[..], cfg, grid);
+    assert(grid.rows == 3 && grid.cols == 3 && grid.sharpe_grid.len == 9);
+    assert(grid.plateau_score >= 0.0 && grid.plateau_score <= 1.0);
+
+    var wfo = kt_backtest::WalkForwardReport { .. };
+    kt_backtest::run_ema_walk_forward(bars[..], 3, 70, fasts[..], slows[..], cfg, wfo);
+    assert(wfo.folds.len == 3);
+    for fld in wfo.folds {
+        assert(fld.is_end == fld.oos_start && fld.oos_end > fld.oos_start);
+    }
+
+    var mc_trades: kt_backtest::TradeRecord[>..] = [];
+    for k in 0..12 {
+        mc_trades.push(kt_backtest::TradeRecord { net_pnl: if (k % 3) == 0 { -220.0 } else { 190.0 }, .. });
+    }
+    let mc = kt_backtest::run_monte_carlo_trades(mc_trades[..], 10000.0, 200, 25.0, 42);
+    assert(mc.runs == 200 && mc.dd_p99_pct >= mc.dd_p95_pct && mc.dd_p95_pct >= mc.dd_p50_pct);
+}
