@@ -1,0 +1,19 @@
+// KTrade Core — Zero-I/O Pure-K Financial Analytics Library Facade.
+
+namespace ktrade_core;
+
+import kt_core.theme.palette;
+import kt_core.theme.tokens;
+import kt_core.i18n.i18n;
+import kt_core.model.ohlcv;
+import kt_core.format.format;
+import kt_core.price_styles.transform;
+import kt_core.indicators.math_ops;
+import kt_core.indicators.vpvr;
+import kt_core.indicators.catalog;
+import kt_core.scripting.engine;
+import kt_core.drawings.drawings;
+import kt_core.replay.replay;
+import kt_core.heatmap.heatmap;
+import kt_core.data.bar_store;
+import kt_core.data.fixture_provider;

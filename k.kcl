@@ -1,0 +1,15 @@
+package {
+    name = "ktrade_core"
+    version = "0.1.0"
+    license = "MIT"
+    description = "Zero-I/O pure-K financial analytics core: OHLCV model, 78 indicators, VPVR, sandboxed Pine-subset backtester, 79 drawings JSON codec, replay, heatmap, and deterministic BarStore."
+    edition = "2026"
+}
+
+toolchain { version = ">=0.8.3" }
+
+dependencies {}
+dev_dependencies {}
+
+build { entry = "ktrade_core.k" output = "build" }
+test { directory = "tests" }
