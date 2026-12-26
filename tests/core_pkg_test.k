@@ -395,3 +395,76 @@ strategy.close("L", when=ta.crossunder(f, s))
     assert(kt_backtest::run_pine_walk_forward(pine_opt, b_h[..], 3, 70, cfg, pwfo));
     assert(pwfo.folds.len == 3);
 }
+
+fn test_p5_portfolio_rebalance_regime_basket_and_carry() {
+    // 1. Multi-Asset Portfolio Rebalancer (EqualWeight / RiskParity / Momentum / VolTarget15)
+    assert(kt_portfolio::rebal_due(0, 24) && kt_portfolio::rebal_due(48, 24) && !kt_portfolio::rebal_due(25, 24));
+    assert(kt_portfolio::rebal_fee_cents(100000, 10) == 100);
+    assert(kt_portfolio::rebal_remainder_bps(9997) == 3);
+
+    var b0: kt_model::OHLCV[>..] = [];
+    var b1: kt_model::OHLCV[>..] = [];
+    var b2: kt_model::OHLCV[>..] = [];
+    kt_data::generate_fixture_bars("BTCUSDT", "1D", 180, b0);
+    kt_data::generate_fixture_bars("ETHUSDT", "1D", 180, b1);
+    kt_data::generate_fixture_bars("NVDA",    "1D", 180, b2);
+    var flat: kt_model::OHLCV[>..] = [];
+    for b in b0 { flat.push(b); }
+    for b in b1 { flat.push(b); }
+    for b in b2 { flat.push(b); }
+    var offs: i64[>..] = [0, b0.len, b0.len + b1.len];
+    var lens: i64[>..] = [b0.len, b1.len, b2.len];
+
+    var rep_rp = kt_portfolio::PortfolioBacktestReport { .. };
+    kt_portfolio::run_portfolio_rebalance(flat[..], offs[..], lens[..], 0, 365.0, kt_portfolio::PortfolioBacktestConfig { scheme: kt_portfolio::AllocScheme.RiskParityInvVol, .. }, rep_rp);
+    assert(rep_rp.asset_count == 3 && rep_rp.equity_curve.len == 180 && rep_rp.rebalance_count >= 5);
+    assert(rep_rp.total_fees > 0.0 && rep_rp.final_weights_pct.len == 3);
+    var wsum: f64 = 0.0;
+    for w in rep_rp.final_weights_pct { wsum += w; }
+    assert(abs(wsum - 100.0) < 0.5);
+
+    var rep_vt = kt_portfolio::PortfolioBacktestReport { .. };
+    kt_portfolio::run_portfolio_rebalance(flat[..], offs[..], lens[..], 0, 365.0, kt_portfolio::PortfolioBacktestConfig { scheme: kt_portfolio::AllocScheme.VolTarget15, .. }, rep_vt);
+    assert(rep_vt.equity_curve.len == 180);
+
+    // 2. Market Regime Classifier (Hurst R/S + Vol Percentile + 4-Regime Strategy Attribution)
+    let reg = kt_analytics::analyze_market_regime(b0[..], 365.0);
+    assert(reg.hurst >= 0.05 && reg.hurst <= 0.95);
+    assert(reg.vol_percentile >= 0.0 && reg.vol_percentile <= 100.0);
+    assert(reg.current_regime >= 0 && reg.current_regime <= 3);
+    var psum: f64 = 0.0;
+    for pt in reg.pct_time { psum += pt; }
+    assert(abs(psum - 100.0) < 0.5);
+
+    var sample_trades: kt_backtest::TradeRecord[>..] = [
+        kt_backtest::TradeRecord { entry_bar: 30, net_pnl: 120.0, .. },
+        kt_backtest::TradeRecord { entry_bar: 70, net_pnl: -45.0, .. },
+        kt_backtest::TradeRecord { entry_bar: 120, net_pnl: 85.0, .. },
+    ];
+    var attr: kt_analytics::RegimeAttributionRow[4] = [kt_analytics::RegimeAttributionRow { .. }; 4];
+    kt_analytics::compute_regime_attribution(b0[..], sample_trades[..], attr);
+    var t_tot: i64 = 0;
+    for a in attr { t_tot += a.trades; }
+    assert(t_tot == 3);
+
+    // 3. 4-Leg Weighted Synthetic Basket Engine
+    assert(!kt_model::is_basket_symbol("ETHUSDT/BTCUSDT")); // ratio stays binary
+    assert(!kt_model::is_basket_symbol("BTC-PERP"));
+    let bs1 = kt_model::parse_basket_expr("0.5*NVDA + 0.5*AMD - SPY");
+    assert(bs1.valid && bs1.leg_count == 3);
+    assert(bs1.legs[0].symbol[..] == "NVDA" && abs(bs1.legs[0].weight - 0.5) < 1e-6);
+    assert(bs1.legs[1].symbol[..] == "AMD"  && abs(bs1.legs[1].weight - 0.5) < 1e-6);
+    assert(bs1.legs[2].symbol[..] == "SPY"  && abs(bs1.legs[2].weight - (-1.0)) < 1e-6);
+    let bs2 = kt_model::parse_basket_expr("ETHUSDT - 0.90*BTCUSDT");
+    assert(bs2.valid && bs2.leg_count == 2 && abs(bs2.legs[1].weight - (-0.90)) < 1e-6);
+    var wts3: f64[>..] = [0.4, 0.4, 0.2];
+    var sb_out: kt_model::OHLCV[>..] = [];
+    kt_model::synthesize_basket_bars(flat[..], offs[..], lens[..], wts3[..], sb_out);
+    assert(sb_out.len == 180 && sb_out[0].high >= sb_out[0].low);
+
+    // 4. Cross-Venue Microstructure Basis & Annualized Carry Engine
+    let carry = kt_analytics::compute_venue_carry("BTCUSDT", 85000.0, 85042.5, 85085.0, 0.0002, "LIVE");
+    assert(abs(carry.cb_premium_bps - 5.0) < 0.01);
+    assert(abs(carry.perp_basis_bps - 10.0) < 0.01);
+    assert(carry.ann_funding_pct > 20.0 && carry.signal_code == kt_analytics::CARRY_CASH_AND_CARRY);
+}

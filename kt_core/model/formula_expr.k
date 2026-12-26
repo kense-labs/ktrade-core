@@ -171,3 +171,170 @@ fn synthesize_formula_bars(
         ib += 1;
     }
 }
+
+// ── P5 N-Leg Weighted Synthetic Factor Basket Engine (up to 4 legs) ──
+// Examples: "0.5*NVDA + 0.5*AMD - SPY", "ETHUSDT - 0.90*BTCUSDT", "0.4*BTCUSDT + 0.4*ETHUSDT + 0.2*SOLUSDT"
+
+struct BasketLeg {
+    symbol: u8[..32] = "",
+    weight: f64 = 1.0,
+}
+
+struct BasketSpec {
+    valid:     bool = false,
+    leg_count: i64 = 0,
+    legs:      BasketLeg[4] = [BasketLeg { .. }; 4],
+    display:   u8[..96] = "",
+}
+
+fn basket_leg_count_valid(n: i64) -> bool
+    ensures valid: result == (n >= 2 && n <= 4)
+{
+    n >= 2 && n <= 4
+}
+
+fn parse_pos_f64_simple(s: const u8[:]) -> f64, bool {
+    let t = trim_formula_slice(s);
+    if t.len == 0 { return 0.0, false; }
+    var int_p: f64 = 0.0;
+    var frac_p: f64 = 0.0;
+    var frac_d: f64 = 1.0;
+    var in_f = false;
+    var digits: i64 = 0;
+    for c in t {
+        if c == '.' && !in_f { in_f = true; continue; }
+        if c < '0' || c > '9' { return 0.0, false; }
+        digits += 1;
+        let dv = (c - '0') as f64;
+        if in_f { frac_d *= 10.0; frac_p += dv / frac_d; }
+        else { int_p = int_p * 10.0 + dv; }
+    }
+    if digits == 0 { return 0.0, false; }
+    return int_p + frac_p, true;
+}
+
+// Parse weighted multi-leg basket expressions (>= 3 legs OR explicit scalar `w*SYM` term).
+// Leaves binary unweighted `A/B`, `A-B`, `A+B`, `A*B` untouched for `parse_formula_expr`.
+fn parse_basket_expr(raw: const u8[:]) -> BasketSpec {
+    var spec = BasketSpec { .. };
+    let t = trim_formula_slice(raw);
+    if t.len < 5 { return spec; }
+    for c in t { if c == '/' { return spec; } }
+
+    var legs: BasketLeg[4] = [BasketLeg { .. }; 4];
+    var lc: i64 = 0;
+    var has_scalar_weight = false;
+
+    var pos: i64 = 0;
+    var sign: f64 = 1.0;
+    while pos < t.len && lc < 4 {
+        while pos < t.len && (t[pos] == ' ' || t[pos] == '\t') { pos += 1; }
+        if pos >= t.len { break; }
+        if t[pos] == '+' { sign = 1.0; pos += 1; continue; }
+        if t[pos] == '-' && lc > 0 { sign = -1.0; pos += 1; continue; }
+        if t[pos] == '-' && lc == 0 { sign = -1.0; pos += 1; }
+
+        let start = pos;
+        var end = pos;
+        while end < t.len {
+            let ch = t[end];
+            if ch == '+' { break; }
+            if ch == '-' && end > start {
+                if t[end - 1] == ' ' || (end + 1 < t.len && t[end + 1] == ' ') { break; }
+                var nxt = end + 1;
+                while nxt < t.len && t[nxt] != '+' && t[nxt] != '-' && t[nxt] != ' ' { nxt += 1; }
+                let suf = t[(end + 1)..nxt];
+                if !is_known_hyphen_suffix(suf) { break; }
+            }
+            end += 1;
+        }
+        let term = trim_formula_slice(t[start..end]);
+        pos = end;
+        if term.len == 0 { return BasketSpec { .. }; }
+
+        var star: i64 = -1;
+        for k in 0..term.len { if term[k] == '*' { star = k; break; } }
+        var w = sign;
+        var sym_s = term;
+        if star > 0 && star + 1 < term.len {
+            let wv, wok = parse_pos_f64_simple(term[0..star]);
+            if wok && wv > 0.0 {
+                w = sign * wv;
+                sym_s = trim_formula_slice(term[(star + 1)..term.len]);
+                has_scalar_weight = true;
+            }
+        }
+        if sym_s.len == 0 || sym_s.len > 31 { return BasketSpec { .. }; }
+        var lg = BasketLeg { weight: w, .. };
+        copy_str32(lg.symbol, sym_s);
+        legs[lc] = lg;
+        lc += 1;
+        sign = 1.0;
+    }
+
+    if pos < t.len { return BasketSpec { .. }; }
+    if !basket_leg_count_valid(lc) { return BasketSpec { .. }; }
+    if lc == 2 && !has_scalar_weight { return BasketSpec { .. }; }
+
+    spec.valid = true;
+    spec.leg_count = lc;
+    for i in 0..lc { spec.legs[i] = legs[i]; }
+    spec.display.append(t[0..min(t.len, 96)]);
+    spec
+}
+
+fn is_basket_symbol(raw: const u8[:]) -> bool {
+    parse_basket_expr(raw).valid
+}
+
+// Strict N-pointer ascending timestamp inner-join synthesis of 2..4 weighted OHLCV legs.
+fn synthesize_basket_bars(
+    bars_flat: const OHLCV[:],
+    offsets: const i64[:],
+    lens: const i64[:],
+    weights: const f64[:],
+    out: OHLCV[>..]&,
+) {
+    out.clear();
+    let m = min(4, min(offsets.len, min(lens.len, weights.len)));
+    if !basket_leg_count_valid(m) { return; }
+    var idx: i64[4] = [0; 4];
+
+    loop {
+        var max_t: i64 = -1;
+        var all_eq = true;
+        var first_t: i64 = 0;
+        for a in 0..m {
+            if idx[a] >= lens[a] { return; }
+            let ta = bars_flat[offsets[a] + idx[a]].time;
+            if a == 0 { first_t = ta; max_t = ta; }
+            else {
+                if ta != first_t { all_eq = false; }
+                if ta > max_t { max_t = ta; }
+            }
+        }
+        if !all_eq {
+            for a in 0..m {
+                while idx[a] < lens[a] && bars_flat[offsets[a] + idx[a]].time < max_t {
+                    idx[a] += 1;
+                }
+            }
+            continue;
+        }
+        var vo: f64 = 0.0; var vh: f64 = 0.0; var vl: f64 = 0.0; var vc: f64 = 0.0;
+        var vmin_vol: f64 = 1e30;
+        for a in 0..m {
+            let b = bars_flat[offsets[a] + idx[a]];
+            let w = weights[a];
+            vo += w * b.open;
+            vh += w * (if w >= 0.0 { b.high } else { b.low });
+            vl += w * (if w >= 0.0 { b.low } else { b.high });
+            vc += w * b.close;
+            if b.volume < vmin_vol { vmin_vol = b.volume; }
+            idx[a] += 1;
+        }
+        let hi = max(max(vo, vc), max(vh, vl));
+        let lo = min(min(vo, vc), min(vh, vl));
+        out.push(OHLCV { time: first_t, open: vo, high: hi, low: lo, close: vc, volume: vmin_vol, .. });
+    }
+}
