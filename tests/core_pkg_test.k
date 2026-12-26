@@ -230,3 +230,62 @@ strategy.close("Long", when=ta.crossunder(fast, slow) or close < close[2])
     let mc = kt_backtest::run_monte_carlo_trades(mc_trades[..], 10000.0, 200, 25.0, 42);
     assert(mc.runs == 200 && mc.dd_p99_pct >= mc.dd_p95_pct && mc.dd_p95_pct >= mc.dd_p50_pct);
 }
+
+fn test_p3_paper_oms_formula_spread_and_screener() {
+    // 1. Formally verified Paper & Replay OMS (Bracket OCO + SL drag + Replay lookahead guard + Journal)
+    assert(kt_exec::oms_can_lock_margin(1000000, 500000, 500));
+    assert(!kt_exec::oms_can_lock_margin(100000, 500000, 500));
+    assert(kt_exec::oms_cash_after_lock(1000000, 500000, 500) == 499500);
+    assert(kt_exec::oms_oco_sibling_should_cancel(2, 1, 7, 7, true));
+    assert(!kt_exec::oms_oco_sibling_should_cancel(1, 1, 7, 7, true));
+    assert(!kt_exec::oms_replay_bar_allowed(15, true, 10));
+    assert(kt_exec::oms_replay_bar_allowed(10, true, 10));
+
+    var acc = kt_exec::PaperAccount { .. };
+    kt_exec::oms_reset_account(acc, 10000.0);
+    let oid = kt_exec::oms_submit_bracket_sized(acc, "BTCUSDT", "1h", true, 100.0, 98.0, 104.0, 5, 1700000000000);
+    assert(oid > 0 && acc.positions.len == 1 && acc.positions[0].side == 1);
+    assert(acc.orders.len == 3); // 1 filled market + 2 working OCO (SL & TP)
+    // Modify SL price (simulating chart drag)
+    assert(kt_exec::oms_modify_order_price(acc, acc.orders[0].id, 98.5));
+    // Replay lookahead guard: bar_idx 12 > cut 8 must NOT trigger SL even if low hits 90
+    let future_b = kt_model::OHLCV { time: 1700003600000, open: 100.0, high: 101.0, low: 90.0, close: 95.0, volume: 100.0, .. };
+    kt_exec::oms_step_bar(acc, "BTCUSDT", "1h", future_b, 12, true, 8);
+    assert(acc.positions[0].side == 1 && acc.journal.len == 0);
+    // Conservative SL-first when both SL (98.5) and TP (104.0) hit on allowed bar -> OCO TP auto-cancelled + Journal logged!
+    let both_hit = kt_model::OHLCV { time: 1700003600000, open: 100.0, high: 106.0, low: 97.0, close: 102.0, volume: 120.0, .. };
+    kt_exec::oms_step_bar(acc, "BTCUSDT", "1h", both_hit, 6, true, 8);
+    assert(acc.positions[0].side == 0 && acc.journal.len == 1 && acc.margin_cents == 0);
+    assert(acc.journal[0].exit_reason[..] == "SL");
+    assert(acc.journal[0].recipe_uri.len > 20);
+    let tp_cancelled = match acc.orders[1].status { Cancelled => true, _ => false };
+    assert(tp_cancelled);
+
+    // 2. Synthetic Formula / Spread / Ratio Chart Engine
+    assert(!kt_model::is_formula_symbol("BTC-USD"));
+    assert(!kt_model::is_formula_symbol("BTC-PERP"));
+    let sp = kt_model::parse_formula_expr("ETHUSDT/BTCUSDT");
+    assert(sp.valid && sp.op == kt_model::FORMULA_OP_DIV && sp.lhs[..] == "ETHUSDT" && sp.rhs[..] == "BTCUSDT");
+    let sp2 = kt_model::parse_formula_expr("BTC-PERP-BTCUSDT");
+    assert(sp2.valid && sp2.op == kt_model::FORMULA_OP_SUB && sp2.lhs[..] == "BTC-PERP" && sp2.rhs[..] == "BTCUSDT");
+
+    var ba: kt_model::OHLCV[>..] = [];
+    var bb: kt_model::OHLCV[>..] = [];
+    kt_data::generate_fixture_bars("ETHUSDT", "1h", 120, ba);
+    kt_data::generate_fixture_bars("BTCUSDT", "1h", 120, bb);
+    var synth: kt_model::OHLCV[>..] = [];
+    kt_model::synthesize_formula_bars(ba[..], bb[..], sp.op, synth);
+    assert(synth.len == 120 && synth[0].close > 0.0 && synth[0].high >= synth[0].low);
+
+    // 3. Cross-Market Multi-Factor Screener & 5-TF MTF Confluence
+    let flt = kt_screen::ScanFilter { .. };
+    var rows: kt_screen::ScanResultRow[>..] = [];
+    let r_btc, ok_btc = kt_screen::scan_symbol_bars("BTCUSDT", "1h", bb[..], 0.0001, flt);
+    let r_eth, ok_eth = kt_screen::scan_symbol_bars("ETHUSDT", "1h", ba[..], -0.0002, flt);
+    assert(ok_btc && ok_eth);
+    assert(r_btc.mtf_score >= -5 && r_btc.mtf_score <= 5);
+    rows.push(r_btc);
+    rows.push(r_eth);
+    kt_screen::sort_scan_rows(rows);
+    assert(rows.len == 2 && abs(rows[0].composite_score) >= abs(rows[1].composite_score));
+}
